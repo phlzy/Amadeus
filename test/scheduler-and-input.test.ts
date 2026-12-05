@@ -258,6 +258,65 @@ describe('GlobalScheduler', () => {
     assert.equal(mergedGroup.replyToId, '9002');
     assert.equal(mergedGroup.parts.some(p => p.type === 'image'), true);
   });
+
+  it('prunes expired shorter-TTL soft wakes sitting behind a still-valid direct message and preserves all charge IDs', async () => {
+    let clock = 1_000_000;
+    const executed: ChatMessage[] = [];
+    const expired: ChatMessage[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+
+    const scheduler = new GlobalScheduler(
+      10,
+      async msg => {
+        executed.push(msg);
+        if (executed.length === 1) await firstGate;
+      },
+      {
+        groupTtlMs: 180_000,
+        coalesceGroup: true,
+        now: () => clock,
+        onGroupExpired: msg => { expired.push(msg); },
+      },
+    );
+    scheduler.setAvailable(true);
+
+    const gConv = makeConversationRef('group', '20001');
+    const oConv = makeConversationRef('private', '10001');
+    scheduler.enqueue({
+      conversation: oConv, conversationId: 'private:10001', audience: 'owner',
+      parts: [{type: 'text', text: 'owner-block'}], text: 'owner-block',
+    });
+
+    // Direct message (180s TTL) at head, followed by soft message (55s TTL)
+    scheduler.enqueue({
+      conversation: gConv, conversationId: 'group:20001', audience: 'group',
+      ttlMs: 180_000, promptRoute: 'direct', parts: [{type: 'text', text: 'direct-180s'}], text: 'direct-180s',
+    });
+    scheduler.enqueue({
+      conversation: gConv, conversationId: 'group:20001', audience: 'group',
+      ttlMs: 55_000, promptRoute: 'interest', softWakeChargeIds: ['chg-expired'],
+      parts: [{type: 'text', text: 'soft-55s'}], text: 'soft-55s',
+    });
+    // Fresh soft message enqueued at +60s will still be valid at +70s
+    clock += 60_000;
+    scheduler.enqueue({
+      conversation: gConv, conversationId: 'group:20001', audience: 'group',
+      ttlMs: 55_000, promptRoute: 'interest', softWakeChargeIds: ['chg-fresh'],
+      parts: [{type: 'text', text: 'soft-fresh'}], text: 'soft-fresh',
+    });
+
+    clock += 10_000; // Now t = 1_070_000: direct-180s age 70s (valid), soft-55s age 70s (expired!), soft-fresh age 10s (valid)
+    releaseFirst();
+    await waitUntil(() => executed.length === 2);
+
+    assert.deepEqual(expired.map(m => m.text), ['soft-55s']);
+    assert.deepEqual(expired[0]?.softWakeChargeIds, ['chg-expired']);
+    assert.ok(executed[1]?.text.includes('direct-180s'));
+    assert.ok(executed[1]?.text.includes('soft-fresh'));
+    assert.equal(executed[1]?.text.includes('soft-55s'), false);
+    assert.deepEqual(executed[1]?.softWakeChargeIds, ['chg-fresh']);
+  });
 });
 
 describe('OwnerInteractions', () => {

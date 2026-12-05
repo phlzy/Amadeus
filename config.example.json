@@ -25,6 +25,24 @@
     "maxImageBytes": 5242880,
     "linkAllowlist": []
   },
+  "embedding": {
+    "enabled": false,
+    "baseUrl": "http://127.0.0.1:11434/v1",
+    "apiKey": "",
+    "model": "bge-small-zh-v1.5",
+    "timeoutMs": 3000
+  },
+  "chatting": {
+    "passiveListen": true,
+    "mode": "mentionOnly",
+    "aliases": [],
+    "interestPrototypes": [],
+    "quietHours": {
+      "start": "23:30",
+      "end": "08:30"
+    },
+    "groupModes": {}
+  },
   "agentPort": 3100,
   "queueLimit": 20
 }

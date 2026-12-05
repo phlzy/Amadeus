@@ -36,6 +36,7 @@ describe('startApplication with dependency overrides', () => {
       ownerQQ: '10001',
       allow: {groups: ['20001']},
       snowluma: {botQQ: '10002', accessToken: 'snow-secret'},
+      chatting: {directWindowMs: 0},
     }));
     const config = await loadConfig(paths);
 

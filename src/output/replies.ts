@@ -23,11 +23,12 @@ export class GroupReplyService {
     private readonly sendText: (conversationId: string, text: string) => Promise<void>,
     dshToken: string,
     private readonly sensitivePaths: readonly string[] = [],
+    private readonly onSent?: (conversationId: string, text: string) => void,
   ) {
     const urlToken = URL.parse(config.snow.wsUrl)?.searchParams.get('access_token');
     this.secrets = [
       config.snow.accessToken, config.snow.wsToken, urlToken ?? '', config.dsh.authToken ?? '',
-      config.snowStartup.webUiPassword, dshToken,
+      config.snowStartup.webUiPassword, config.embedding.apiKey, dshToken,
     ];
     this.server = createServer({requestTimeout: 15000}, (request, response) => {
       void this.handle(request, response);
@@ -101,6 +102,7 @@ export class GroupReplyService {
       }
       if (!this.tickets.delete(ticket) || entry.expiresAt < Date.now()) return reply(403, '授权已失效');
       await this.sendText(entry.conversationId, text);
+      this.onSent?.(entry.conversationId, text);
       reply(200, '已发送');
     } catch (error) {
       logFailure('warn', 'group_reply_failed', 'send_group_reply', error);

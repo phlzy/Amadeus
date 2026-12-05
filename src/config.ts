@@ -61,6 +61,36 @@ const mediaSchema = z.object({
   maxImageBytes: z.number().int().positive().max(20 * 1024 * 1024).default(5 * 1024 * 1024),
   linkAllowlist: z.array(z.string().trim().min(1)).optional(),
 }).optional();
+const embeddingSchema = z.object({
+  enabled: z.boolean().default(false),
+  baseUrl: z.string().trim().min(1).default('http://127.0.0.1:11434/v1'),
+  apiKey: z.string().default(''),
+  model: z.string().trim().min(1).default('bge-small-zh-v1.5'),
+  timeoutMs: z.number().int().positive().max(30_000).default(3_000),
+}).optional();
+const chattingModeSchema = z.enum(['mentionOnly', 'restrained', 'natural', 'lively']);
+export type ChattingMode = z.infer<typeof chattingModeSchema>;
+const quietHoursSchema = z.object({
+  start: z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/).default('23:30'),
+  end: z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/).default('08:30'),
+});
+const chattingSchema = z.object({
+  passiveListen: z.boolean().default(true),
+  mode: chattingModeSchema.default('mentionOnly'),
+  aliases: z.array(z.string().trim().min(1)).max(32).default([]),
+  interestPrototypes: z.array(z.string().trim().min(1)).max(64).default([]),
+  questionPrototypes: z.array(z.string().trim().min(1)).max(64).optional(),
+  quietHours: quietHoursSchema.optional(),
+  groupModes: z.record(z.string().refine(validId), chattingModeSchema).default({}),
+  directWindowMs: z.number().int().min(0).max(30_000).default(2_000),
+  softWindowMs: z.number().int().min(0).max(60_000).default(5_000),
+  groupTtlMs: z.number().int().min(5_000).max(600_000).default(180_000),
+  softTtlMs: z.number().int().min(5_000).max(300_000).default(55_000),
+  largeGroupMessageThreshold: z.number().int().positive().default(60),
+  weights: z.record(z.string(), z.number().finite()).optional(),
+  bias: z.number().finite().optional(),
+  thresholdBias: z.number().finite().optional(),
+}).optional();
 const configSchema = z.object({
   ownerQQ: id.nullish(), agentPort: z.number().optional(),
   queueLimit: z.number().int().positive().default(20),
@@ -74,6 +104,8 @@ const configSchema = z.object({
     installDir: z.string().optional(), webUiUrl: z.string().optional(), webUiPassword: z.string().optional(),
   }).optional(),
   media: mediaSchema,
+  embedding: embeddingSchema,
+  chatting: chattingSchema,
 });
 
 export type Config = Awaited<ReturnType<typeof loadConfig>>;
@@ -97,6 +129,13 @@ export async function loadConfig(paths = resolveAppPaths()) {
   const sandbox = cfg.ownerPrivateSandbox || 'danger-full-access';
   if (!['read-only','workspace-write','danger-full-access'].includes(sandbox)) {
     throw new OperationError('validate_owner_permissions', 'invalid_config');
+  }
+  const embeddingUrl = cfg.embedding?.baseUrl ?? 'http://127.0.0.1:11434/v1';
+  if (cfg.embedding?.enabled) {
+    const parsedUrl = URL.parse(embeddingUrl);
+    if (!parsedUrl || !['http:', 'https:'].includes(parsedUrl.protocol)) {
+      throw new OperationError('validate_embedding_url', 'invalid_config');
+    }
   }
   return {
     owner, blockedUsers, port, sandbox, queueLimit: cfg.queueLimit,
@@ -122,6 +161,30 @@ export async function loadConfig(paths = resolveAppPaths()) {
       imageMode: cfg.media?.imageMode ?? 'multimodal',
       maxImageBytes: cfg.media?.maxImageBytes ?? 5 * 1024 * 1024,
       linkAllowlist: cfg.media?.linkAllowlist ?? [],
+    },
+    embedding: {
+      enabled: cfg.embedding?.enabled ?? false,
+      baseUrl: embeddingUrl,
+      apiKey: cfg.embedding?.apiKey ?? '',
+      model: cfg.embedding?.model ?? 'bge-small-zh-v1.5',
+      timeoutMs: cfg.embedding?.timeoutMs ?? 3_000,
+    },
+    chatting: {
+      passiveListen: cfg.chatting?.passiveListen ?? true,
+      mode: cfg.chatting?.mode ?? 'mentionOnly',
+      aliases: cfg.chatting?.aliases ?? [],
+      interestPrototypes: cfg.chatting?.interestPrototypes ?? [],
+      questionPrototypes: cfg.chatting?.questionPrototypes,
+      quietHours: cfg.chatting?.quietHours,
+      groupModes: cfg.chatting?.groupModes ?? {},
+      directWindowMs: cfg.chatting?.directWindowMs ?? 2_000,
+      softWindowMs: cfg.chatting?.softWindowMs ?? 5_000,
+      groupTtlMs: cfg.chatting?.groupTtlMs ?? 180_000,
+      softTtlMs: cfg.chatting?.softTtlMs ?? 55_000,
+      largeGroupMessageThreshold: cfg.chatting?.largeGroupMessageThreshold ?? 60,
+      weights: cfg.chatting?.weights,
+      bias: cfg.chatting?.bias,
+      thresholdBias: cfg.chatting?.thresholdBias,
     },
   };
 }

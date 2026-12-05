@@ -14,12 +14,13 @@ import { createAudiencePolicies, sendOwnerResult, type AudiencePolicy } from './
 import type { BridgeStatus } from './core/bridge-ipc.js';
 import { conversationKey, makeConversationRef } from './core/conversation.js';
 import { OneBotPlatform } from './platform/onebot.js';
-import { acceptMessage } from './input/normalize.js';
 import { OwnerInteractions } from './input/owner-interactions.js';
 import { GlobalScheduler } from './scheduler/global.js';
 import { OutputDispatcher } from './output/dispatcher.js';
 import { GroupReplyService } from './output/replies.js';
+import { createHttpEmbeddingClient, type EmbeddingClient } from './media/embedding.js';
 import { enrichMessage, type MediaProviders } from './media/pipeline.js';
+import { GroupAttentionCoordinator } from './group/coordinator.js';
 import type {
   AgentContentPart,
   AgentPort,
@@ -103,6 +104,8 @@ export interface ApplicationOverrides {
   readPersona?: () => Promise<PersonaProfile>;
   platform?: PlatformPort;
   mediaProviders?: MediaProviders;
+  embeddingClient?: EmbeddingClient;
+  now?: () => number;
   dshAddress?: string;
   dshToken?: string;
   replyListenPort?: number;
@@ -144,7 +147,14 @@ export async function startApplication(
   const sensitivePaths = collectSensitivePaths(paths, config.cwd);
   const platform = overrides.platform ?? new OneBotPlatform(config.snow);
   const output = new OutputDispatcher(platform, destination => Boolean(presetFor(destination, config)));
-  const replies = new GroupReplyService(config, (destination, text) => output.sendText(destination, text), token ?? '', sensitivePaths);
+  let coordinator: GroupAttentionCoordinator | undefined;
+  const replies = new GroupReplyService(
+    config,
+    (destination, text) => output.sendText(destination, text),
+    token ?? '',
+    sensitivePaths,
+    (conversationId, text) => coordinator?.onBotReplySent(conversationId, text),
+  );
   const policies = createAudiencePolicies(replies);
   const ownerDestination = config.owner ? conversationKey(makeConversationRef('private', config.owner)) : '';
   const controls = new OwnerInteractions(text => output.sendText(ownerDestination, text));
@@ -163,7 +173,10 @@ export async function startApplication(
     await mkdir(config.cwd, {recursive: true}).catch((cause: unknown) => {
       throw new OperationError('create_session_directory', failureReason(cause), {cause});
     });
-    const secrets = [token ?? '', config.dsh.authToken ?? '', config.snow.accessToken, config.snow.wsToken, config.snowStartup.webUiPassword];
+    const secrets = [
+      token ?? '', config.dsh.authToken ?? '', config.snow.accessToken, config.snow.wsToken,
+      config.snowStartup.webUiPassword, config.embedding.apiKey,
+    ];
     const agent = overrides.createAgent
       ? await overrides.createAgent({config, paths, controls, readPersona, secrets, address: address ?? '', token: token ?? ''})
       : await (async () => {
@@ -172,7 +185,7 @@ export async function startApplication(
         const client = new DshClient(rpc);
         const events = new DshEventStream(origin, rpc);
         const binding = new SessionBinding(client, events, config, await createSessionRegistry(config, paths.stateDir),
-          secrets, readPersona, paths.stateDir, sensitivePaths);
+          secrets, readPersona, paths.stateDir, sensitivePaths, overrides.now);
         return new DshAgent(client, events, binding, controls, createActiveTurnStore(paths.stateDir));
       })();
     const enrich = (message: ChatMessage, turnSignal: AbortSignal) => enrichMessage(message, {
@@ -180,8 +193,26 @@ export async function startApplication(
       fetchMedia: platform.fetchMedia?.bind(platform),
       providers: overrides.mediaProviders,
     }, turnSignal);
-    const queue = scheduler = new GlobalScheduler(config.queueLimit,
-      message => runChat(message, agent, output, policies[message.audience], enrich, signal));
+    const embeddingClient = overrides.embeddingClient ??
+      (config.embedding.enabled ? createHttpEmbeddingClient(config.embedding) : undefined);
+    const queue = scheduler = new GlobalScheduler(
+      config.queueLimit,
+      message => runChat(coordinator!.prepareForRun(message), agent, output, policies[message.audience], enrich, signal),
+      {
+        groupTtlMs: config.chatting.groupTtlMs,
+        now: overrides.now,
+        onGroupExpired: message => coordinator?.onGroupExpired(message),
+      },
+    );
+    coordinator = new GroupAttentionCoordinator({
+      config,
+      stateDir: paths.stateDir,
+      enqueue: message => queue.enqueue(message),
+      hasPendingOwner: () => queue.hasPendingOwner(),
+      onOwnerControlMessage: text => controls.consume(text),
+      embeddingClient,
+      now: overrides.now,
+    });
     let dsh: DshStatus = {connected: false, recovery: 'idle'};
     let oneBot: PlatformStatus = {state: 'connecting'};
     const publish = () => {
@@ -195,9 +226,7 @@ export async function startApplication(
     }, (destination, result) => sendOwnerResult(output, destination, result), signal);
     await platform.run({
       receive(input) {
-        const message = acceptMessage(input, config);
-        if (!message || (message.audience === 'owner' && controls.consume(message.text))) return;
-        queue.enqueue(message);
+        coordinator!.handlePlatformMessage(input);
       },
       report(status) {
         oneBot = status;
@@ -209,6 +238,7 @@ export async function startApplication(
     if (!shutdown?.aborted) throw error;
   } finally {
     lifetime.abort();
+    await coordinator?.dispose();
     scheduler?.setAvailable(false);
     controls.clear();
     replies.close();

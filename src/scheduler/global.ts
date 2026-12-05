@@ -7,6 +7,7 @@ export interface GlobalSchedulerOptions {
   groupTtlMs?: number;
   coalesceGroup?: boolean;
   now?: () => number;
+  onGroupExpired?: (message: ChatMessage) => void;
 }
 
 interface WaitingMessage {
@@ -41,7 +42,7 @@ export function formatGroupMessageHeader(message: ChatMessage): string {
 export function coalesceGroupMessages(messages: readonly ChatMessage[]): ChatMessage {
   const first = messages[0];
   if (!first) throw new Error('不能合并空消息批次');
-  if (messages.length === 1 && !first.senderName && !first.replyTo) return first;
+  if (messages.length === 1 && (first.formattedGroupContext || (!first.senderName && !first.replyTo))) return first;
   const latest = messages[messages.length - 1]!;
   const mergedParts: MessagePart[] = [];
   const textLines: string[] = [];
@@ -53,6 +54,14 @@ export function coalesceGroupMessages(messages: readonly ChatMessage[]): ChatMes
   };
 
   for (const msg of messages) {
+    if (msg.formattedGroupContext) {
+      if (msg.text.trim()) textLines.push(msg.text.trim());
+      for (const part of msg.parts) {
+        if (part.type === 'text') appendText(part.text);
+        else mergedParts.push(part);
+      }
+      continue;
+    }
     const header = formatGroupMessageHeader(msg);
     const bodyText = msg.text.trim();
     textLines.push(bodyText ? `${header} ${bodyText}` : header);
@@ -75,11 +84,20 @@ export function coalesceGroupMessages(messages: readonly ChatMessage[]): ChatMes
   }
 
   const mentionedIds = [...new Set(messages.flatMap(m => m.mentionedIds ?? []))];
+  const batchMessageIds = [...new Set(messages.flatMap(m =>
+    m.batchMessageIds ?? (m.messageId ? [m.messageId] : []),
+  ))];
+  const batchPassiveSeqs = [...new Set(messages.flatMap(m => m.batchPassiveSeqs ?? []))];
+  const softWakeChargeIds = [...new Set(messages.flatMap(m => m.softWakeChargeIds ?? []))];
+  const ttls = messages.map(m => m.ttlMs).filter((ttl): ttl is number => ttl !== undefined);
+  const ttlMs = ttls.length > 0 ? Math.max(...ttls) : undefined;
+  const promptRoute = messages.find(m => m.promptRoute === 'direct')?.promptRoute ?? latest.promptRoute;
 
   return {
     conversation: latest.conversation,
     conversationId: latest.conversationId,
     audience: 'group',
+    formattedGroupContext: true,
     ...(latest.senderId ? {senderId: latest.senderId} : {}),
     ...(latest.senderName ? {senderName: latest.senderName} : {}),
     ...(latest.messageId ? {messageId: latest.messageId} : {}),
@@ -92,6 +110,11 @@ export function coalesceGroupMessages(messages: readonly ChatMessage[]): ChatMes
     ...(latest.replyTo ? {replyTo: latest.replyTo} : {}),
     ...(messages.some(m => m.quoteTargetIsSelf) ? {quoteTargetIsSelf: true} : {}),
     ...(messages.some(m => m.quoteTargetIsOther) ? {quoteTargetIsOther: true} : {}),
+    ...(ttlMs !== undefined ? {ttlMs} : {}),
+    ...(promptRoute ? {promptRoute} : {}),
+    ...(batchMessageIds.length ? {batchMessageIds} : {}),
+    ...(batchPassiveSeqs.length ? {batchPassiveSeqs} : {}),
+    ...(softWakeChargeIds.length ? {softWakeChargeIds} : {}),
     parts: mergedParts,
     text: textLines.join('\n'),
   };
@@ -102,6 +125,8 @@ export class GlobalScheduler {
   private readonly groupTtlMs: number;
   private readonly coalesceGroup: boolean;
   private readonly now: () => number;
+  private readonly onGroupExpired?: (message: ChatMessage) => void;
+  private activeAudience: ChatMessage['audience'] | undefined;
   private sequence = 0;
   private running = false;
   private available = false;
@@ -115,12 +140,22 @@ export class GlobalScheduler {
     this.groupTtlMs = options.groupTtlMs ?? DEFAULT_GROUP_TTL_MS;
     this.coalesceGroup = options.coalesceGroup ?? true;
     this.now = options.now ?? (() => Date.now());
+    this.onGroupExpired = options.onGroupExpired;
+  }
+
+  hasPendingOwner(): boolean {
+    if (this.activeAudience === 'owner') return true;
+    for (const queue of this.queues.values()) {
+      if (queue.some(item => item.message.audience === 'owner')) return true;
+    }
+    return false;
   }
 
   enqueue(message: ChatMessage): void {
     const queue = this.queues.get(message.conversationId) ?? [];
     if (queue.length === this.limit) {
-      queue.shift();
+      const dropped = queue.shift();
+      if (dropped?.message.audience === 'group') this.onGroupExpired?.(dropped.message);
       logEvent('warn', 'waiting_message_dropped', 'enqueue_turn');
     }
     queue.push({message, sequence: ++this.sequence, enqueuedAt: this.now()});
@@ -138,17 +173,22 @@ export class GlobalScheduler {
   }
 
   private pruneExpired(): void {
-    if (this.groupTtlMs <= 0) return;
     const currentNow = this.now();
     for (const [conversationId, queue] of this.queues) {
+      const kept: WaitingMessage[] = [];
       let expired = 0;
-      while (queue.length && queue[0]!.message.audience === 'group' &&
-          currentNow - queue[0]!.enqueuedAt > this.groupTtlMs) {
-        queue.shift();
-        expired++;
+      for (const item of queue) {
+        const ttl = item.message.ttlMs ?? this.groupTtlMs;
+        if (item.message.audience === 'group' && ttl > 0 && currentNow - item.enqueuedAt > ttl) {
+          this.onGroupExpired?.(item.message);
+          expired++;
+        } else {
+          kept.push(item);
+        }
       }
       if (expired > 0) logEvent('info', 'waiting_group_message_expired', 'dequeue_turn');
-      if (!queue.length) this.queues.delete(conversationId);
+      if (kept.length === 0) this.queues.delete(conversationId);
+      else if (expired > 0) this.queues.set(conversationId, kept);
     }
   }
 
@@ -178,10 +218,13 @@ export class GlobalScheduler {
       while (this.available) {
         const next = this.takeNext();
         if (!next) break;
+        this.activeAudience = next.audience;
         try { await this.run(next); }
         catch (error) { logFailure('error', 'turn_processing_failed', 'dispatch_turn', error); }
+        finally { this.activeAudience = undefined; }
       }
     } finally {
+      this.activeAudience = undefined;
       this.running = false;
     }
   }

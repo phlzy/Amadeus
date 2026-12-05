@@ -45,6 +45,12 @@ export interface PlatformMessage {
   replyTo?: ReplyTarget;
   quoteTargetIsSelf?: boolean;
   quoteTargetIsOther?: boolean;
+  ttlMs?: number;
+  formattedGroupContext?: boolean;
+  promptRoute?: 'direct' | 'chorus' | 'question' | 'continuity' | 'interest';
+  batchMessageIds?: string[];
+  batchPassiveSeqs?: number[];
+  softWakeChargeIds?: string[];
   parts: MessagePart[];
   text: string;
 }
@@ -65,6 +71,12 @@ export interface ChatMessage {
   replyTo?: ReplyTarget;
   quoteTargetIsSelf?: boolean;
   quoteTargetIsOther?: boolean;
+  ttlMs?: number;
+  formattedGroupContext?: boolean;
+  promptRoute?: 'direct' | 'chorus' | 'question' | 'continuity' | 'interest';
+  batchMessageIds?: string[];
+  batchPassiveSeqs?: number[];
+  softWakeChargeIds?: string[];
   parts: MessagePart[];
   text: string;
 }
